@@ -7,6 +7,11 @@
 #include <avrt.h>
 #include <cmath>
 #include <cassert>
+#include <barrier>
+#include <iostream>
+#include <thread>
+
+#include "spsc_queue.hpp"
 
 #include <fftw3.h>
 
@@ -18,6 +23,17 @@ static float g_bins[OVY_NR_BINS] = { 0 };
 static float* g_fftIn = NULL;
 static fftwf_complex* g_fftOut = NULL;
 fftwf_plan g_fftPlan;
+
+#define NR_THREADS 2
+static std::barrier g_init_barrier(NR_THREADS);
+
+typedef struct
+{
+	size_t frames;
+	LARGE_INTEGER timestamp;
+} telemetry_t;
+
+SPSCQueue<telemetry_t, 128> g_telemetry_queue;
 
 static void PerformFFT(float* samples)
 {
@@ -45,8 +61,162 @@ static void Animate(uint32_t* px, int width, int height)
 	}
 }
 
+
+
+void TelemetryThread()
+{
+	LARGE_INTEGER fs;
+	QueryPerformanceFrequency(&fs);
+
+	assert(fs.QuadPart != 0);
+
+	float fs_f = (float)fs.QuadPart;
+
+	g_init_barrier.arrive_and_wait();
+
+	telemetry_t data[2];
+
+	if (!g_telemetry_queue.pop(&data[0]))
+	{
+		std::this_thread::sleep_for(std::chrono::microseconds(1));
+	}
+
+	while (true)
+	{
+		if (!g_telemetry_queue.pop(&data[1]))
+		{
+			std::this_thread::sleep_for(std::chrono::microseconds(1));
+		}
+
+		float time_ms = (data[1].timestamp.QuadPart - data[0].timestamp.QuadPart) / fs_f;
+
+		std::cout << time_ms * 1000 << " : " << data[1].frames << std::endl;
+
+		data[0] = data[1];
+	}
+}
+
+void AudioThread()
+{
+	IMMDeviceEnumerator* enumr = NULL;
+	IMMDevice* device = NULL;
+	IAudioClient* client = NULL;
+	IAudioCaptureClient* capture = NULL;
+	HRESULT hr;
+
+	hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+	assert(SUCCEEDED(hr));
+
+	hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), NULL, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&enumr);
+	assert(SUCCEEDED(hr));
+
+	enumr->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+	device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, NULL, (void**)&client);
+
+	WAVEFORMATEX* fmt = NULL;
+	client->GetMixFormat(&fmt);
+	assert(fmt->nChannels == 2);
+
+	client->Initialize(
+		AUDCLNT_SHAREMODE_SHARED,
+		AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+		0,
+		0,
+		fmt,
+		NULL
+	);
+
+	HANDLE hAudioEvent = CreateEvent(
+		NULL,
+		FALSE,
+		FALSE,
+		NULL
+	);
+
+	hr = client->SetEventHandle(hAudioEvent);
+	assert(SUCCEEDED(hr));
+
+	client->GetService(__uuidof(IAudioCaptureClient), (void**)&capture);
+	client->Start();
+
+	int current_bin = 0;
+
+	LARGE_INTEGER timestamp;
+
+	g_init_barrier.arrive_and_wait();
+
+	while (true)
+	{
+		if (WaitForSingleObject(hAudioEvent, INFINITE) != WAIT_OBJECT_0)
+			continue;
+
+		UINT32 packetFrames = 0;
+
+		while (true)
+		{
+			hr = capture->GetNextPacketSize(&packetFrames);
+			if (FAILED(hr) || packetFrames == 0)
+				break;
+
+			BYTE* data;
+			UINT32 numFrames;
+			DWORD flags;
+
+			capture->GetBuffer(&data, &numFrames, &flags, NULL, NULL);
+
+			/*float* samples = (float*)data;
+			UINT32 count = numFrames * fmt->nChannels;
+
+			int j = 0;
+			for (int i = 0; i < count; i += fmt->nChannels)
+			{
+				g_fftIn[j++] = 0.5f * (samples[i] + samples[i + 1]);
+			}
+
+			fftwf_execute(g_fftPlan);
+
+			float max = 0.0f;
+			for (j = 0; j < OVY_NR_BINS; j++)
+			{
+				float r = g_fftOut[j][0];
+				float i = g_fftOut[j][1];
+				float mag = sqrtf(r * r + i * i);
+				mag = powf(mag, 0.5);
+				g_bins[j] = mag * 0.2 + 0.8 * g_bins[j];
+			}
+
+
+			Animate((uint32_t*)bits, ovy_w, ovy_h);*/
+
+			bool bOk = QueryPerformanceCounter(&timestamp);
+			assert(bOk);
+
+			g_telemetry_queue.push({ packetFrames, timestamp });
+
+			capture->ReleaseBuffer(numFrames);
+			//UpdateLayeredWindow(hwnd, screenDC, &winPos, &size, memDC, &srcPos, 0, &bf, ULW_ALPHA);
+
+		}
+
+	}
+
+	client->Stop();
+
+	CloseHandle(hAudioEvent);
+
+	if (capture) capture->Release();
+	if (client) client->Release();
+	if (device) device->Release();
+	if (enumr) enumr->Release();
+
+	CoUninitialize();
+}
+
 int main(void)
 {
+	std::thread th_telemetry(TelemetryThread);
+	std::thread th_audio(AudioThread);
+
 	HWND taskbar = FindWindowA("Shell_TrayWnd", NULL);
 
 	RECT rc;
@@ -110,78 +280,12 @@ int main(void)
 
 	// -----------------
 
-
-	IMMDeviceEnumerator* enumr = NULL;
-	IMMDevice* device = NULL;
-	IAudioClient* client = NULL;
-	IAudioCaptureClient* capture = NULL;
-
-	CoCreateInstance(__uuidof(MMDeviceEnumerator), NULL, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&enumr);
-
-	enumr->GetDefaultAudioEndpoint(eRender, eConsole, &device);
-	device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, NULL, (void**)&client);
-
-	WAVEFORMATEX* fmt = NULL;
-	client->GetMixFormat(&fmt);
-	assert(fmt->nChannels == 2);
-
-	client->Initialize(
-		AUDCLNT_SHAREMODE_SHARED,
-		AUDCLNT_STREAMFLAGS_LOOPBACK,
-		0,
-		0,
-		fmt,
-		NULL
-	); // TODO: CALLBACK
-
-	client->GetService(__uuidof(IAudioCaptureClient), (void**)&capture);
-	client->Start();
-
-	int current_bin = 0;
-
-	while (1)
+	while (true)
 	{
-		UINT32 packetFrames = 0;
-		capture->GetNextPacketSize(&packetFrames);
-
-		if (packetFrames > 0)
-		{
-			BYTE* data;
-			UINT32 numFrames;
-			DWORD flags;
-
-			capture->GetBuffer(&data, &numFrames, &flags, NULL, NULL);
-
-			float* samples = (float*)data;
-			UINT32 count = numFrames * fmt->nChannels;
-			
-			int j = 0;
-			for (int i = 0; i < count; i += fmt->nChannels)
-			{
-				g_fftIn[j++] = 0.5f * (samples[i] + samples[i + 1]);
-			}
-
-			fftwf_execute(g_fftPlan);
-
-			float max = 0.0f;
-			for (j = 0; j < OVY_NR_BINS; j++)
-			{
-				float r = g_fftOut[j][0];
-				float i = g_fftOut[j][1];
-				float mag = sqrtf(r * r + i * i);
-				mag = powf(mag, 0.5);
-				g_bins[j] = mag * 0.2 + 0.8 * g_bins[j];
-			}
-
-
-			Animate((uint32_t*)bits, ovy_w, ovy_h);
-			
-			capture->ReleaseBuffer(numFrames);
-			UpdateLayeredWindow(hwnd, screenDC, &winPos, &size, memDC, &srcPos, 0, &bf, ULW_ALPHA);
-		}
-
-		Sleep(1);
+		Sleep(100);
 	}
+
+	
 
 	DeleteObject(hBitmap);
 	DeleteDC(memDC);
@@ -192,6 +296,9 @@ int main(void)
 	g_fftIn = NULL;
 	fftwf_free(g_fftOut);
 	g_fftOut = NULL;
+
+	th_telemetry.join();
+	th_audio.join();
 
 	return 0;
 }
