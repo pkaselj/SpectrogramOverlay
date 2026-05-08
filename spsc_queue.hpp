@@ -62,7 +62,7 @@ private:
 	alignas(std::hardware_destructive_interference_size) std::atomic<size_t> write_idx;
 	alignas(std::hardware_destructive_interference_size) std::atomic<size_t> read_idx;
 
-	T data[CAPACITY];
+	T data[CAPACITY] = {0};
 
 	static constexpr size_t MASK = CAPACITY - 1;
 };

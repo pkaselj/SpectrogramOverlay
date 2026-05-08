@@ -15,16 +15,12 @@
 
 #include <fftw3.h>
 
-#define OVY_NR_BINS 128
+#define OVY_NR_BINS 256
 #define FFT_SIZE (OVY_NR_BINS * 2)
 
-static float g_bins[OVY_NR_BINS] = { 0 };
+#define AUDIO_PACKET_SIZE 480
 
-static float* g_fftIn = NULL;
-static fftwf_complex* g_fftOut = NULL;
-fftwf_plan g_fftPlan;
-
-#define NR_THREADS 2
+#define NR_THREADS 3
 static std::barrier g_init_barrier(NR_THREADS);
 
 typedef struct
@@ -35,12 +31,23 @@ typedef struct
 
 SPSCQueue<telemetry_t, 128> g_telemetry_queue;
 
-static void PerformFFT(float* samples)
+typedef struct
 {
+	float samples[2 * AUDIO_PACKET_SIZE];
+	size_t count;
+} audio_packet_t;
 
-}
+SPSCQueue<audio_packet_t, 64> g_audio_queue;
 
-static void Animate(uint32_t* px, int width, int height)
+typedef struct
+{
+	float bins[OVY_NR_BINS];
+} audio_bins_t;
+
+SPSCQueue<audio_bins_t, 64> g_visu_queue;
+
+
+static void Animate(float* bins, uint32_t* px, int width, int height)
 {
 	size_t bin_width = ceilf(width * 1.0f / OVY_NR_BINS);
 
@@ -49,7 +56,7 @@ static void Animate(uint32_t* px, int width, int height)
 		for (size_t x = 0; x < width; x++)
 		{
 			size_t bin = x / bin_width;
-			if (y < (1.0f - g_bins[bin]) * height)
+			if (y < (1.0f - bins[bin]) * height)
 			{
 				px[x + y * width] = 0;
 			}
@@ -61,7 +68,83 @@ static void Animate(uint32_t* px, int width, int height)
 	}
 }
 
+void VisualizationThread()
+{
+	HWND taskbar = FindWindowA("Shell_TrayWnd", NULL);
 
+	RECT rc;
+	GetWindowRect(taskbar, &rc);
+
+	int ovy_w = 500;
+	int ovy_h = abs(rc.top - rc.bottom);
+	int ovy_x = rc.left + 200;
+	int ovy_y = rc.bottom - ovy_h;
+
+
+	WNDCLASSA wc = { 0 };
+	wc.lpfnWndProc = DefWindowProcA;
+	wc.hInstance = GetModuleHandleA(NULL);
+	wc.lpszClassName = "SpectrogramOverlayClass";
+	RegisterClassA(&wc);
+
+	HWND hwnd = CreateWindowExA(
+		WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+		"SpectrogramOverlayClass",
+		"",
+		WS_POPUP,
+		ovy_x,
+		ovy_y,
+		ovy_w,
+		ovy_h,
+		NULL,
+		NULL,
+		GetModuleHandleA(NULL),
+		NULL
+	);
+
+	ShowWindow(hwnd, SW_SHOW);
+
+	HDC screenDC = GetDC(NULL);
+	HDC memDC = CreateCompatibleDC(screenDC);
+
+	BITMAPINFO bmi = { 0 };
+	bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+	bmi.bmiHeader.biWidth = ovy_w;
+	bmi.bmiHeader.biHeight = -ovy_h; // top-down bitmap
+	bmi.bmiHeader.biPlanes = 1;
+	bmi.bmiHeader.biBitCount = 32;
+	bmi.bmiHeader.biCompression = BI_RGB;
+
+	void* bits = NULL;
+	HBITMAP hBitmap = CreateDIBSection(memDC, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+	SelectObject(memDC, hBitmap);
+
+	POINT srcPos = { 0, 0 };
+	SIZE size = { ovy_w, ovy_h };
+	POINT winPos = { ovy_x, ovy_y };
+
+	BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+
+	g_init_barrier.arrive_and_wait();
+
+	while (true)
+	{
+		audio_bins_t packet;
+		// Wait on signal
+		while (!g_visu_queue.pop(&packet))
+		{
+			//_mm_pause();
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+
+		Animate(packet.bins, (uint32_t*)bits, ovy_w, ovy_h);
+		UpdateLayeredWindow(hwnd, screenDC, &winPos, &size, memDC, &srcPos, 0, &bf, ULW_ALPHA);
+	}
+
+	DeleteObject(hBitmap);
+	DeleteDC(memDC);
+	ReleaseDC(NULL, screenDC);
+}
 
 void TelemetryThread()
 {
@@ -96,8 +179,83 @@ void TelemetryThread()
 	}
 }
 
+void FFTThread()
+{
+	float* fftIn = NULL;
+	fftwf_complex* fftOut = NULL;
+	fftwf_plan fftPlan;
+
+	fftIn = (float*)fftwf_malloc(sizeof(float) * FFT_SIZE);
+	fftOut = (fftwf_complex*)fftwf_malloc(sizeof(fftwf_complex) * FFT_SIZE);
+	fftPlan = fftwf_plan_dft_r2c_1d(FFT_SIZE, fftIn, fftOut, FFTW_MEASURE);
+
+	g_init_barrier.arrive_and_wait();
+
+	audio_bins_t previous_out;
+
+	while (true)
+	{
+		audio_packet_t packet;
+		// Wait on signal
+		while (!g_audio_queue.pop(&packet))
+		{
+			//_mm_pause();
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+
+		float* samples = (float*)packet.samples;
+
+		int channels = 2; // fmt->nChannels
+		assert((packet.count / channels) <= FFT_SIZE);
+
+		memset(fftIn, 0, sizeof(float) * FFT_SIZE);
+
+		int j = 0;
+		for (int i = 0; i < packet.count; i += channels)
+		{
+			fftIn[j++] = 0.5f * (samples[i] + samples[i + 1]);
+		}
+
+		fftwf_execute(fftPlan);
+
+		audio_bins_t out;
+		float max = 0.0f;
+		for (j = 0; j < OVY_NR_BINS; j++)
+		{
+			float r = fftOut[j][0];
+			float i = fftOut[j][1];
+			float mag = sqrtf(r * r + i * i);
+			mag = powf(mag, 0.5);
+			out.bins[j] = mag * 0.2 + 0.8 * previous_out.bins[j];
+		}
+
+		previous_out = out;
+		g_visu_queue.push(std::move(out));
+	}
+
+	fftwf_destroy_plan(fftPlan);
+	fftwf_free(fftIn);
+	fftwf_free(fftOut);
+	fftIn = NULL;
+	fftOut = NULL;
+}
+
 void AudioThread()
 {
+	// ----- MMCSS
+
+	DWORD taskIdx = 0;
+	HANDLE mmcssHandle = AvSetMmThreadCharacteristicsA("Audio", &taskIdx);
+	assert(mmcssHandle != NULL);
+
+	BOOL bOk = AvSetMmThreadPriority(
+		mmcssHandle,
+		AVRT_PRIORITY_CRITICAL
+	);
+	assert(bOk);
+
+	// -----
+
 	IMMDeviceEnumerator* enumr = NULL;
 	IMMDevice* device = NULL;
 	IAudioClient* client = NULL;
@@ -164,29 +322,13 @@ void AudioThread()
 
 			capture->GetBuffer(&data, &numFrames, &flags, NULL, NULL);
 
-			/*float* samples = (float*)data;
-			UINT32 count = numFrames * fmt->nChannels;
+			assert(packetFrames == AUDIO_PACKET_SIZE); // For now
 
-			int j = 0;
-			for (int i = 0; i < count; i += fmt->nChannels)
-			{
-				g_fftIn[j++] = 0.5f * (samples[i] + samples[i + 1]);
-			}
+			audio_packet_t packet;
+			packet.count = numFrames * fmt->nChannels;
 
-			fftwf_execute(g_fftPlan);
-
-			float max = 0.0f;
-			for (j = 0; j < OVY_NR_BINS; j++)
-			{
-				float r = g_fftOut[j][0];
-				float i = g_fftOut[j][1];
-				float mag = sqrtf(r * r + i * i);
-				mag = powf(mag, 0.5);
-				g_bins[j] = mag * 0.2 + 0.8 * g_bins[j];
-			}
-
-
-			Animate((uint32_t*)bits, ovy_w, ovy_h);*/
+			memcpy(packet.samples, data, packet.count * sizeof(float));
+			g_audio_queue.push(std::move(packet));
 
 			bool bOk = QueryPerformanceCounter(&timestamp);
 			assert(bOk);
@@ -194,15 +336,14 @@ void AudioThread()
 			g_telemetry_queue.push({ packetFrames, timestamp });
 
 			capture->ReleaseBuffer(numFrames);
-			//UpdateLayeredWindow(hwnd, screenDC, &winPos, &size, memDC, &srcPos, 0, &bf, ULW_ALPHA);
-
 		}
-
 	}
 
 	client->Stop();
 
 	CloseHandle(hAudioEvent);
+
+	AvRevertMmThreadCharacteristics(mmcssHandle);
 
 	if (capture) capture->Release();
 	if (client) client->Release();
@@ -214,91 +355,20 @@ void AudioThread()
 
 int main(void)
 {
-	std::thread th_telemetry(TelemetryThread);
+	// std::thread th_telemetry(TelemetryThread);
 	std::thread th_audio(AudioThread);
-
-	HWND taskbar = FindWindowA("Shell_TrayWnd", NULL);
-
-	RECT rc;
-	GetWindowRect(taskbar, &rc);
-
-	int ovy_w = 500;
-	int ovy_h = abs(rc.top - rc.bottom);
-	int ovy_x = rc.left + 200;
-	int ovy_y = rc.bottom - ovy_h;
-
-
-	WNDCLASSA wc = { 0 };
-	wc.lpfnWndProc = DefWindowProcA;
-	wc.hInstance = GetModuleHandleA(NULL);
-	wc.lpszClassName = "SpectrogramOverlayClass";
-	RegisterClassA(&wc);
-
-	HWND hwnd = CreateWindowExA(
-		WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-		"SpectrogramOverlayClass",
-		"",
-		WS_POPUP,
-		ovy_x,
-		ovy_y,
-		ovy_w,
-		ovy_h,
-		NULL,
-		NULL,
-		GetModuleHandleA(NULL),
-		NULL
-	);
-
-	ShowWindow(hwnd, SW_SHOW);
-
-	HDC screenDC = GetDC(NULL);
-	HDC memDC = CreateCompatibleDC(screenDC);
-
-	BITMAPINFO bmi = { 0 };
-	bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-	bmi.bmiHeader.biWidth = ovy_w;
-	bmi.bmiHeader.biHeight = -ovy_h; // top-down bitmap
-	bmi.bmiHeader.biPlanes = 1;
-	bmi.bmiHeader.biBitCount = 32;
-	bmi.bmiHeader.biCompression = BI_RGB;
-
-	void* bits = NULL;
-	HBITMAP hBitmap = CreateDIBSection(memDC, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
-	SelectObject(memDC, hBitmap);
-
-	POINT srcPos = { 0, 0 };
-	SIZE size = { ovy_w, ovy_h };
-	POINT winPos = { ovy_x, ovy_y };
-
-	BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-
-	// -----------------
-
-	g_fftIn = (float*)fftwf_malloc(sizeof(float) * FFT_SIZE);
-	g_fftOut = (fftwf_complex*)fftwf_malloc(sizeof(fftwf_complex) * FFT_SIZE);
-	g_fftPlan = fftwf_plan_dft_r2c_1d(FFT_SIZE, g_fftIn, g_fftOut, FFTW_MEASURE);
-
-	// -----------------
+	std::thread th_fft(FFTThread);
+	std::thread th_visu(VisualizationThread);
 
 	while (true)
 	{
 		Sleep(100);
 	}
 
-	
-
-	DeleteObject(hBitmap);
-	DeleteDC(memDC);
-	ReleaseDC(NULL, screenDC);
-
-	fftwf_destroy_plan(g_fftPlan);
-	fftwf_free(g_fftIn);
-	g_fftIn = NULL;
-	fftwf_free(g_fftOut);
-	g_fftOut = NULL;
-
-	th_telemetry.join();
+	th_visu.join();
+	th_fft.join();
 	th_audio.join();
+	// th_telemetry.join();
 
 	return 0;
 }
