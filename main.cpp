@@ -75,10 +75,17 @@ void VisualizationThread()
 	RECT rc;
 	GetWindowRect(taskbar, &rc);
 
+#if 1
 	int ovy_w = 500;
-	int ovy_h = abs(rc.top - rc.bottom);
-	int ovy_x = rc.left + 200;
-	int ovy_y = rc.bottom - ovy_h;
+	int ovy_h = 50;
+	int ovy_x = 0;
+	int ovy_y = rc.top - ovy_h;
+#else
+	int ovy_w = 500;
+	int ovy_h = 150;
+	int ovy_x = 300;
+	int ovy_y = 300;
+#endif
 
 
 	WNDCLASSA wc = { 0 };
@@ -224,9 +231,11 @@ void FFTThread()
 		{
 			float r = fftOut[j][0];
 			float i = fftOut[j][1];
-			float mag = sqrtf(r * r + i * i);
-			mag = powf(mag, 0.5);
-			out.bins[j] = mag * 0.2 + 0.8 * previous_out.bins[j];
+			float mag = 0.0f;
+			if(j != 0)
+			 mag = 2.0f * sqrtf(r * r + i * i);
+			mag = powf(mag, 0.5f);
+			out.bins[j] = mag * 0.2f + 0.8f * previous_out.bins[j];
 		}
 
 		previous_out = out;
@@ -322,7 +331,7 @@ void AudioThread()
 
 			capture->GetBuffer(&data, &numFrames, &flags, NULL, NULL);
 
-			assert(packetFrames == AUDIO_PACKET_SIZE); // For now
+			//assert(packetFrames == AUDIO_PACKET_SIZE); // For now
 
 			audio_packet_t packet;
 			packet.count = numFrames * fmt->nChannels;
