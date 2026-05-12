@@ -10,22 +10,24 @@
 #include <barrier>
 #include <iostream>
 #include <thread>
+#include <algorithm>
 
 #include "spsc_queue.hpp"
 
 #include <fftw3.h>
 
-#define OVY_NR_BINS 256
+#define OVY_NR_BINS 2048
 #define FFT_SIZE (OVY_NR_BINS * 2)
 
 #define AUDIO_PACKET_SIZE 480
 
-#define NR_THREADS 3
+#define NR_THREADS 4
 static std::barrier g_init_barrier(NR_THREADS);
+
+static std::atomic<bool> g_is_running = true;
 
 typedef struct
 {
-	size_t frames;
 	LARGE_INTEGER timestamp;
 } telemetry_t;
 
@@ -46,10 +48,27 @@ typedef struct
 
 SPSCQueue<audio_bins_t, 64> g_visu_queue;
 
+static float CalculateNormalizedPower(float* bins)
+{
+	float power = 0.0f;
+	for (size_t i = 0; i < OVY_NR_BINS; i++)
+	{
+		power += bins[i] * bins[i];
+	}
+	return power / OVY_NR_BINS; // Normalize
+}
 
 static void Animate(float* bins, uint32_t* px, int width, int height)
 {
 	size_t bin_width = ceilf(width * 1.0f / OVY_NR_BINS);
+
+	float power = CalculateNormalizedPower(bins);
+	constexpr float max_shade = 0xFF;
+	constexpr float min_shade = 0xFF;
+	constexpr float max_x = 1.0f;
+	constexpr float min_x = 0.0;
+	constexpr float shade_factor = (max_shade - min_shade) / (max_x - min_x);
+	uint32_t shade = (uint32_t)(power * shade_factor + min_shade) << 16;
 
 	for (size_t y = 0; y < height; y++)
 	{
@@ -62,7 +81,7 @@ static void Animate(float* bins, uint32_t* px, int width, int height)
 			}
 			else
 			{
-				px[x + y * width] = (0x88FF0000);
+				px[x + y * width] = (0x88000000 | shade);
 			}
 		}
 	}
@@ -76,7 +95,7 @@ void VisualizationThread()
 	GetWindowRect(taskbar, &rc);
 
 #if 1
-	int ovy_w = 500;
+	int ovy_w = 1000;
 	int ovy_h = 50;
 	int ovy_x = 0;
 	int ovy_y = rc.top - ovy_h;
@@ -134,7 +153,7 @@ void VisualizationThread()
 
 	g_init_barrier.arrive_and_wait();
 
-	while (true)
+	while (g_is_running)
 	{
 		audio_bins_t packet;
 		// Wait on signal
@@ -164,25 +183,18 @@ void TelemetryThread()
 
 	g_init_barrier.arrive_and_wait();
 
-	telemetry_t data[2];
+	telemetry_t data;
 
-	if (!g_telemetry_queue.pop(&data[0]))
+	while (g_is_running)
 	{
-		std::this_thread::sleep_for(std::chrono::microseconds(1));
-	}
-
-	while (true)
-	{
-		if (!g_telemetry_queue.pop(&data[1]))
+		if (!g_telemetry_queue.pop(&data))
 		{
 			std::this_thread::sleep_for(std::chrono::microseconds(1));
 		}
 
-		float time_ms = (data[1].timestamp.QuadPart - data[0].timestamp.QuadPart) / fs_f;
+		float time_us = 1.0e6f * data.timestamp.QuadPart / fs_f;
 
-		std::cout << time_ms * 1000 << " : " << data[1].frames << std::endl;
-
-		data[0] = data[1];
+		printf("%3.04f us\n", time_us);
 	}
 }
 
@@ -200,7 +212,7 @@ void FFTThread()
 
 	audio_bins_t previous_out;
 
-	while (true)
+	while (g_is_running)
 	{
 		audio_packet_t packet;
 		// Wait on signal
@@ -209,6 +221,12 @@ void FFTThread()
 			//_mm_pause();
 			std::this_thread::sleep_for(std::chrono::milliseconds(1));
 		}
+
+		telemetry_t telemetry;
+		LARGE_INTEGER timestamp_start = {0};
+		LARGE_INTEGER timestamp_end = {0};
+
+		QueryPerformanceCounter(&timestamp_start);
 
 		float* samples = (float*)packet.samples;
 
@@ -237,6 +255,10 @@ void FFTThread()
 			mag = powf(mag, 0.5f);
 			out.bins[j] = mag * 0.2f + 0.8f * previous_out.bins[j];
 		}
+
+		QueryPerformanceCounter(&timestamp_end);
+		telemetry.timestamp.QuadPart = timestamp_end.QuadPart - timestamp_start.QuadPart;
+		g_telemetry_queue.push(std::move(telemetry));
 
 		previous_out = out;
 		g_visu_queue.push(std::move(out));
@@ -284,6 +306,8 @@ void AudioThread()
 	client->GetMixFormat(&fmt);
 	assert(fmt->nChannels == 2);
 
+	std::cout << "Samples per sec: " << fmt->nSamplesPerSec << std::endl;
+
 	client->Initialize(
 		AUDCLNT_SHAREMODE_SHARED,
 		AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
@@ -312,7 +336,7 @@ void AudioThread()
 
 	g_init_barrier.arrive_and_wait();
 
-	while (true)
+	while (g_is_running)
 	{
 		if (WaitForSingleObject(hAudioEvent, INFINITE) != WAIT_OBJECT_0)
 			continue;
@@ -342,8 +366,6 @@ void AudioThread()
 			bool bOk = QueryPerformanceCounter(&timestamp);
 			assert(bOk);
 
-			g_telemetry_queue.push({ packetFrames, timestamp });
-
 			capture->ReleaseBuffer(numFrames);
 		}
 	}
@@ -362,22 +384,43 @@ void AudioThread()
 	CoUninitialize();
 }
 
+static HANDLE g_shutdown_event = INVALID_HANDLE_VALUE;
+
+BOOL WINAPI HandlerRoutine(DWORD dwCtrlType)
+{
+	if (dwCtrlType == CTRL_C_EVENT || dwCtrlType == CTRL_BREAK_EVENT || dwCtrlType == CTRL_CLOSE_EVENT)
+	{
+		SetEvent(g_shutdown_event);
+	}
+
+	return TRUE;
+}
+
+
 int main(void)
 {
-	// std::thread th_telemetry(TelemetryThread);
+	g_shutdown_event = CreateEvent(NULL, TRUE, FALSE, NULL);
+
+	SetConsoleCtrlHandler(HandlerRoutine, TRUE);
+
+	std::thread th_telemetry(TelemetryThread);
 	std::thread th_audio(AudioThread);
 	std::thread th_fft(FFTThread);
 	std::thread th_visu(VisualizationThread);
 
-	while (true)
+	while (WaitForSingleObject(g_shutdown_event, INFINITE) != WAIT_OBJECT_0)
 	{
-		Sleep(100);
+		;
 	}
+
+	g_is_running = false;
 
 	th_visu.join();
 	th_fft.join();
 	th_audio.join();
-	// th_telemetry.join();
+	th_telemetry.join();
+
+	CloseHandle(g_shutdown_event);
 
 	return 0;
 }
